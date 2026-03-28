@@ -81,7 +81,7 @@ fi
 TREES_DIR="$GIT_ROOT/.trees"
 mkdir -p "$TREES_DIR"
 
-# Add .trees to .gitignore if not already there
+# Add .trees to main repo .gitignore if not already there
 if ! grep -qxF '.trees' "$GIT_ROOT/.gitignore" 2>/dev/null; then
     echo '.trees' >> "$GIT_ROOT/.gitignore"
     info "Added .trees to .gitignore"
@@ -101,6 +101,14 @@ else
     ok "Worktree created at $TREE_PATH"
 fi
 
+# Add ws-specific files to .git/info/exclude (local-only, never committed)
+EXCLUDE_FILE="$GIT_ROOT/.git/info/exclude"
+for entry in '.ws-session' '.diffity-pid'; do
+    if ! grep -qxF "$entry" "$EXCLUDE_FILE" 2>/dev/null; then
+        echo "$entry" >> "$EXCLUDE_FILE"
+    fi
+done
+
 # ── Start diffity ──
 info "Starting diffity..."
 
@@ -116,7 +124,7 @@ fi
 # Start diffity in the worktree directory, in background
 # --no-open: suppress diffity's own browser launch; we open it via cmux
 cd "$TREE_PATH"
-$DIFFITY_CMD --no-open --dark > "$DIFFITY_LOG" 2>&1 &
+$DIFFITY_CMD --no-open --dark --base "$BASE" --compare "$BRANCH" > "$DIFFITY_LOG" 2>&1 &
 DIFFITY_PID=$!
 
 # Save PID for cleanup
@@ -175,11 +183,20 @@ if $IN_CMUX; then
     BROWSER_OUTPUT=$(cmux new-pane --type browser --direction right --url "$DIFFITY_URL" 2>&1 || true)
     BROWSER_SURFACE=$(echo "$BROWSER_OUTPUT" | grep -o 'surface:[0-9]*' | head -1 || echo "")
 
-    # Wait for diffity to finish loading, then apply browser customisations
+    # Wait for diffity to finish loading, then apply browser customisations.
+    # On a clean worktree diffity shows "No changes" and never renders the sidebar,
+    # so create a temp file to force a diff, apply customisations, then remove it.
     if [[ -n "$BROWSER_SURFACE" ]]; then
+        WS_INIT_FILE="$TREE_PATH/.ws-init"
+        echo "ws-start init" > "$WS_INIT_FILE"
+
         # Wait until the sidebar button is in the DOM — reliable sign the UI is fully rendered
         cmux browser --surface "$BROWSER_SURFACE" wait \
             --selector 'button[title="Hide sidebar"]' --timeout 15 2>/dev/null || true
+
+        # Remove the temp file now that the UI has rendered
+        rm -f "$WS_INIT_FILE"
+
         # Switch to unified mode
         cmux browser --surface "$BROWSER_SURFACE" eval \
             "Array.from(document.querySelectorAll('button')).find(b=>b.textContent.trim()==='Unified')?.click()" \
