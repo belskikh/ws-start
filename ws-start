@@ -1,0 +1,254 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ─────────────────────────────────────────────────────────
+# ws-start — create an isolated agent workspace
+#
+# Usage:
+#   ws-start <branch-name> [base-branch]
+#
+# What it does:
+#   1. Creates a git worktree at .trees/<branch-name>
+#   2. cd's into it (changes your shell's cwd)
+#   3. Starts diffity for this worktree
+#   4. Opens diffity UI in a cmux browser split pane
+#
+# After ws-start finishes, you're in the worktree dir.
+# Launch any agent you want: claude, codex, opencode, aider…
+# ─────────────────────────────────────────────────────────
+
+SCRIPT_NAME="ws-start"
+
+# ── Colors ──
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
+CYAN='\033[0;36m'
+BOLD='\033[1m'
+NC='\033[0m'
+
+info()  { echo -e "${CYAN}[$SCRIPT_NAME]${NC} $*"; }
+ok()    { echo -e "${GREEN}[$SCRIPT_NAME]${NC} $*"; }
+warn()  { echo -e "${YELLOW}[$SCRIPT_NAME]${NC} $*"; }
+err()   { echo -e "${RED}[$SCRIPT_NAME]${NC} $*" >&2; }
+
+usage() {
+    echo -e "${BOLD}Usage:${NC} $SCRIPT_NAME <branch-name> [base-branch]"
+    echo ""
+    echo "  branch-name   Name for the new branch and worktree"
+    echo "  base-branch   Branch to base off (default: main, falls back to master)"
+    echo ""
+    echo -e "${BOLD}Examples:${NC}"
+    echo "  $SCRIPT_NAME feature-auth"
+    echo "  $SCRIPT_NAME fix-payments develop"
+    exit 1
+}
+
+# ── Arg parsing ──
+[[ $# -lt 1 ]] && usage
+BRANCH="$1"
+BASE="${2:-}"
+
+# ── Pre-flight checks ──
+command -v git >/dev/null 2>&1    || { err "git not found"; exit 1; }
+command -v diffity >/dev/null 2>&1 || command -v npx >/dev/null 2>&1 || { err "diffity not found. Install: npm i -g diffity"; exit 1; }
+
+# Check we're inside a git repo
+# Use --git-common-dir so we get the main repo root even when called from inside a worktree
+GIT_COMMON=$(git rev-parse --git-common-dir 2>/dev/null) || { err "Not inside a git repo"; exit 1; }
+GIT_ROOT=$(cd "$GIT_COMMON/.." && pwd)
+
+# Check we're inside cmux (optional — works without it, just no browser pane)
+IN_CMUX=false
+if [[ -n "${CMUX_WORKSPACE_ID:-}" ]]; then
+    IN_CMUX=true
+fi
+
+# ── Determine base branch ──
+if [[ -z "$BASE" ]]; then
+    if git show-ref --verify --quiet refs/heads/main; then
+        BASE="main"
+    elif git show-ref --verify --quiet refs/heads/master; then
+        BASE="master"
+    else
+        # Use current branch as base
+        BASE=$(git branch --show-current)
+        warn "No main/master found, using current branch: $BASE"
+    fi
+fi
+
+# ── Create trees directory ──
+TREES_DIR="$GIT_ROOT/.trees"
+mkdir -p "$TREES_DIR"
+
+# Add .trees to .gitignore if not already there
+if ! grep -qxF '.trees' "$GIT_ROOT/.gitignore" 2>/dev/null; then
+    echo '.trees' >> "$GIT_ROOT/.gitignore"
+    info "Added .trees to .gitignore"
+fi
+
+# ── Create worktree ──
+TREE_PATH="$TREES_DIR/$BRANCH"
+
+if [[ -d "$TREE_PATH" ]]; then
+    warn "Worktree already exists: $TREE_PATH"
+    info "Reusing existing worktree"
+else
+    info "Creating worktree: $BRANCH (from $BASE)"
+    git worktree add -b "$BRANCH" "$TREE_PATH" "$BASE" 2>/dev/null || \
+    git worktree add "$TREE_PATH" "$BRANCH" 2>/dev/null || \
+    { err "Failed to create worktree. Does branch '$BRANCH' already exist?"; exit 1; }
+    ok "Worktree created at $TREE_PATH"
+fi
+
+# ── Start diffity ──
+info "Starting diffity..."
+
+# Create a temp file to capture diffity output (to extract port)
+DIFFITY_LOG=$(mktemp /tmp/diffity-${BRANCH}.XXXXXX)
+
+# Try global diffity first, fall back to npx
+DIFFITY_CMD="diffity"
+if ! command -v diffity >/dev/null 2>&1; then
+    DIFFITY_CMD="npx diffity"
+fi
+
+# Start diffity in the worktree directory, in background
+# --no-open: suppress diffity's own browser launch; we open it via cmux
+cd "$TREE_PATH"
+$DIFFITY_CMD --no-open --dark > "$DIFFITY_LOG" 2>&1 &
+DIFFITY_PID=$!
+
+# Save PID for cleanup
+echo "$DIFFITY_PID" > "$TREE_PATH/.diffity-pid"
+
+# Wait for diffity to start and extract port
+DIFFITY_PORT=""
+for i in $(seq 1 15); do
+    sleep 0.5
+    # Try to extract port from log output
+    if [[ -f "$DIFFITY_LOG" ]]; then
+        DIFFITY_PORT=$(grep -oE '(localhost|127\.0\.0\.1):[0-9]+' "$DIFFITY_LOG" | head -1 | grep -oE '[0-9]+$' || true)
+        if [[ -n "$DIFFITY_PORT" ]]; then
+            break
+        fi
+        # Also try matching just a port number line like ":5391" or "port 5391"
+        DIFFITY_PORT=$(grep -oE 'port[: ]+[0-9]+' "$DIFFITY_LOG" | grep -oE '[0-9]+' | head -1 || true)
+        if [[ -n "$DIFFITY_PORT" ]]; then
+            break
+        fi
+        # Try bare URL
+        DIFFITY_PORT=$(grep -oE 'http://[^:]+:[0-9]+' "$DIFFITY_LOG" | grep -oE '[0-9]+$' | head -1 || true)
+        if [[ -n "$DIFFITY_PORT" ]]; then
+            break
+        fi
+    fi
+done
+
+if [[ -z "$DIFFITY_PORT" ]]; then
+    # Default port as fallback
+    DIFFITY_PORT="5391"
+    warn "Could not detect diffity port, assuming $DIFFITY_PORT"
+fi
+
+DIFFITY_URL="http://localhost:${DIFFITY_PORT}"
+ok "Diffity running on $DIFFITY_URL (PID: $DIFFITY_PID)"
+
+# Save session info for ws-edit and ws-stop
+cat > "$TREE_PATH/.ws-session" <<EOF
+BRANCH=$BRANCH
+TREE_PATH=$TREE_PATH
+DIFFITY_PID=$DIFFITY_PID
+DIFFITY_PORT=$DIFFITY_PORT
+DIFFITY_URL=$DIFFITY_URL
+GIT_ROOT=$GIT_ROOT
+EOF
+
+# ── Open browser pane + utility terminal in cmux ──
+if $IN_CMUX; then
+    # Capture main pane ref so we can return focus to it
+    MAIN_PANE=$(cmux identify 2>/dev/null | grep -o '"pane_ref" *: *"[^"]*"' | head -1 | grep -o 'pane:[^ "]*' || echo "")
+
+    # 1. Open diffity directly as a browser pane to the right
+    # Capture output to extract the surface ref (e.g. "OK surface:8 workspace:3")
+    info "Opening diffity in cmux browser pane..."
+    BROWSER_OUTPUT=$(cmux new-pane --type browser --direction right --url "$DIFFITY_URL" 2>&1 || true)
+    BROWSER_SURFACE=$(echo "$BROWSER_OUTPUT" | grep -o 'surface:[0-9]*' | head -1 || echo "")
+
+    # Wait for diffity to finish loading, then apply browser customisations
+    if [[ -n "$BROWSER_SURFACE" ]]; then
+        # Wait until the sidebar button is in the DOM — reliable sign the UI is fully rendered
+        cmux browser --surface "$BROWSER_SURFACE" wait \
+            --selector 'button[title="Hide sidebar"]' --timeout 15 2>/dev/null || true
+        # Switch to unified mode
+        cmux browser --surface "$BROWSER_SURFACE" eval \
+            "Array.from(document.querySelectorAll('button')).find(b=>b.textContent.trim()==='Unified')?.click()" \
+            2>/dev/null || true
+        sleep 0.3
+        # Hide the files sidebar
+        cmux browser --surface "$BROWSER_SURFACE" eval \
+            "document.querySelector('button[title=\"Hide sidebar\"]')?.click()" \
+            2>/dev/null || true
+        # 80% zoom
+        cmux browser --surface "$BROWSER_SURFACE" eval "document.body.style.zoom='0.8'" 2>/dev/null || true
+    fi
+    sleep 0.3
+
+    # 2. Split down explicitly from the browser surface → utility terminal
+    info "Opening utility terminal pane..."
+    if [[ -n "$BROWSER_SURFACE" ]]; then
+        UTIL_OUTPUT=$(cmux new-split down --surface "$BROWSER_SURFACE" 2>&1 || true)
+    else
+        UTIL_OUTPUT=$(cmux new-pane --type terminal --direction down 2>&1 || true)
+    fi
+    UTIL_SURFACE=$(echo "$UTIL_OUTPUT" | grep -o 'surface:[0-9]*' | head -1 || echo "")
+    sleep 0.3
+
+    # Resize utility pane to ~20% of total height (new pane starts at 50%, shrink by 30%)
+    TERM_LINES=$(tput lines 2>/dev/null || echo 40)
+    SHRINK=$(( TERM_LINES * 3 / 10 ))
+    cmux resize-pane -U --amount "$SHRINK" 2>/dev/null || true
+
+    # cd into the worktree in the utility pane explicitly by surface ref
+    if [[ -n "$UTIL_SURFACE" ]]; then
+        cmux send --surface "$UTIL_SURFACE" "cd $TREE_PATH\n"
+    else
+        cmux send "cd $TREE_PATH\n"
+    fi
+    sleep 0.1
+
+    # 3. Return focus to the main (left) terminal pane and cd into worktree
+    if [[ -n "$MAIN_PANE" ]]; then
+        cmux focus-pane --pane "$MAIN_PANE" 2>/dev/null || true
+    fi
+    cmux send --surface "$CMUX_SURFACE_ID" "cd $TREE_PATH\n"
+
+    ok "Layout ready: terminal | diffity + utility pane"
+else
+    warn "Not running in cmux — open manually: $DIFFITY_URL"
+fi
+
+# ── Final output ──
+echo ""
+echo -e "${BOLD}${GREEN}✓ Workspace ready!${NC}"
+echo -e "  ${BOLD}Branch:${NC}   $BRANCH"
+echo -e "  ${BOLD}Path:${NC}     $TREE_PATH"
+echo -e "  ${BOLD}Diff:${NC}     $DIFFITY_URL"
+echo ""
+echo -e "  ${BOLD}Layout:${NC}"
+echo -e "  ┌──────────────────┬──────────────────┐"
+echo -e "  │                  │  diffity (browser)│"
+echo -e "  │  terminal        ├──────────────────┤"
+echo -e "  │  (you are here)  │  utility terminal │"
+echo -e "  └──────────────────┴──────────────────┘"
+echo ""
+echo -e "  ${CYAN}In this pane — launch any agent:${NC}"
+echo -e "    claude / codex / opencode / aider"
+echo ""
+echo -e "  ${CYAN}In utility pane — run anytime:${NC}"
+echo -e "    ws-edit          # opens VS Code"
+echo -e "    ws-edit cursor   # opens Cursor"
+echo -e "    git status / git log / etc."
+echo ""
+echo -e "  ${CYAN}Cleanup:${NC}  ws-stop"
+echo ""

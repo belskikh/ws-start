@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ─────────────────────────────────────────────────────────
+# ws-stop — clean up the current workspace session
+#
+# Usage:
+#   ws-stop           # stops diffity, keeps worktree
+#   ws-stop --remove  # stops diffity AND removes worktree
+# ─────────────────────────────────────────────────────────
+
+REMOVE_TREE=false
+[[ "${1:-}" == "--remove" ]] && REMOVE_TREE=true
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
+CYAN='\033[0;36m'
+NC='\033[0m'
+
+# ── Find session ──
+find_session() {
+    local dir="$PWD"
+    while [[ "$dir" != "/" ]]; do
+        if [[ -f "$dir/.ws-session" ]]; then
+            echo "$dir"
+            return 0
+        fi
+        dir=$(dirname "$dir")
+    done
+    return 1
+}
+
+SESSION_DIR=$(find_session) || {
+    echo -e "${RED}[ws-stop]${NC} No workspace session found."
+    exit 1
+}
+
+source "$SESSION_DIR/.ws-session"
+
+# ── Kill diffity ──
+if [[ -n "${DIFFITY_PID:-}" ]] && kill -0 "$DIFFITY_PID" 2>/dev/null; then
+    kill "$DIFFITY_PID" 2>/dev/null || true
+    echo -e "${GREEN}[ws-stop]${NC} Diffity stopped (PID: $DIFFITY_PID)"
+else
+    echo -e "${YELLOW}[ws-stop]${NC} Diffity was not running"
+fi
+
+# ── Clean up session files ──
+rm -f "$SESSION_DIR/.ws-session"
+rm -f "$SESSION_DIR/.diffity-pid"
+
+# ── Remove worktree if requested ──
+if $REMOVE_TREE; then
+    echo -e "${YELLOW}[ws-stop]${NC} Removing worktree: $BRANCH"
+    git -C "$GIT_ROOT" worktree remove "$TREE_PATH" --force 2>/dev/null || {
+        echo -e "${RED}[ws-stop]${NC} Could not remove worktree. Remove manually:"
+        echo "  cd $GIT_ROOT && git worktree remove .trees/$BRANCH --force"
+    }
+    echo -e "${GREEN}[ws-stop]${NC} Worktree removed"
+
+    # cd back to repo root — the worktree dir is gone so we must leave it.
+    # cmux send types the command into this terminal after the script exits.
+    if [[ -n "${CMUX_SURFACE_ID:-}" ]]; then
+        cmux send --surface "$CMUX_SURFACE_ID" "cd $GIT_ROOT\n"
+    else
+        echo -e "${CYAN}[ws-stop]${NC} Run: cd $GIT_ROOT"
+    fi
+else
+    echo -e "${CYAN}[ws-stop]${NC} Worktree kept at: $TREE_PATH"
+    echo "  To remove later: ws-stop --remove"
+fi
+
+echo -e "${GREEN}[ws-stop]${NC} Session cleaned up"

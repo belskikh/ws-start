@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ─────────────────────────────────────────────────────────
+# ws-edit — open editor for the current workspace worktree
+#
+# Usage:
+#   ws-edit [code|cursor]
+#
+# Run this from ANY pane in your cmux workspace.
+# It detects the worktree from the current directory
+# and opens the right editor window.
+# ─────────────────────────────────────────────────────────
+
+EDITOR_CHOICE="${1:-code}"
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+CYAN='\033[0;36m'
+NC='\033[0m'
+
+# ── Find the worktree root ──
+# Strategy: look for .ws-session in current dir or parents
+find_session() {
+    local dir="$PWD"
+    while [[ "$dir" != "/" ]]; do
+        if [[ -f "$dir/.ws-session" ]]; then
+            echo "$dir"
+            return 0
+        fi
+        dir=$(dirname "$dir")
+    done
+    return 1
+}
+
+SESSION_DIR=$(find_session) || {
+    echo -e "${RED}[ws-edit]${NC} No workspace session found in current directory tree."
+    echo "  Make sure you're inside a worktree created by ws-start."
+    echo "  Or cd into the worktree directory first."
+    exit 1
+}
+
+source "$SESSION_DIR/.ws-session"
+
+# ── Resolve editor command ──
+case "$EDITOR_CHOICE" in
+    code|vscode)
+        if command -v code >/dev/null 2>&1; then
+            EDITOR_CMD="code"
+        else
+            echo -e "${RED}[ws-edit]${NC} VS Code CLI (code) not found."
+            echo "  Install it: VS Code → Cmd+Shift+P → 'Install code command in PATH'"
+            exit 1
+        fi
+        ;;
+    cursor)
+        if command -v cursor >/dev/null 2>&1; then
+            EDITOR_CMD="cursor"
+        else
+            echo -e "${RED}[ws-edit]${NC} Cursor CLI not found."
+            echo "  Install it: Cursor → Cmd+Shift+P → 'Install cursor command in PATH'"
+            exit 1
+        fi
+        ;;
+    *)
+        # Allow arbitrary editor commands (zed, nvim, etc.)
+        EDITOR_CMD="$EDITOR_CHOICE"
+        if ! command -v "$EDITOR_CMD" >/dev/null 2>&1; then
+            echo -e "${RED}[ws-edit]${NC} Editor '$EDITOR_CMD' not found in PATH."
+            exit 1
+        fi
+        ;;
+esac
+
+echo -e "${CYAN}[ws-edit]${NC} Opening ${EDITOR_CMD} → ${TREE_PATH}"
+"$EDITOR_CMD" "$TREE_PATH"
+echo -e "${GREEN}[ws-edit]${NC} Editor opened for branch: $BRANCH"
