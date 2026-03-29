@@ -101,6 +101,10 @@ else
     ok "Worktree created at $TREE_PATH"
 fi
 
+# Capture the base commit SHA — used as fixed diffity base so the full branch
+# diff (committed + uncommitted) is always visible regardless of live refreshes
+BASE_SHA=$(git rev-parse "$BASE" 2>/dev/null || echo "$BASE")
+
 # Add ws-specific files to .git/info/exclude (local-only, never committed)
 EXCLUDE_FILE="$GIT_ROOT/.git/info/exclude"
 for entry in '.ws-session' '.diffity-pid'; do
@@ -124,7 +128,7 @@ fi
 # Start diffity in the worktree directory, in background
 # --no-open: suppress diffity's own browser launch; we open it via cmux
 cd "$TREE_PATH"
-$DIFFITY_CMD --no-open --dark --base "$BASE" --compare "$BRANCH" > "$DIFFITY_LOG" 2>&1 &
+$DIFFITY_CMD --no-open --dark --base "$BASE_SHA" > "$DIFFITY_LOG" 2>&1 &
 DIFFITY_PID=$!
 
 # Save PID for cleanup
@@ -159,7 +163,7 @@ if [[ -z "$DIFFITY_PORT" ]]; then
     warn "Could not detect diffity port, assuming $DIFFITY_PORT"
 fi
 
-DIFFITY_URL="http://localhost:${DIFFITY_PORT}"
+DIFFITY_URL="http://localhost:${DIFFITY_PORT}/diff?ref=${BASE_SHA}"
 ok "Diffity running on $DIFFITY_URL (PID: $DIFFITY_PID)"
 
 # Save session info for ws-edit and ws-stop
@@ -239,6 +243,10 @@ if $IN_CMUX; then
         cmux focus-pane --pane "$MAIN_PANE" 2>/dev/null || true
     fi
     cmux send --surface "$CMUX_SURFACE_ID" "cd $TREE_PATH\n"
+
+    # Persist surface refs so ws-stop can close the panes
+    echo "BROWSER_SURFACE=$BROWSER_SURFACE" >> "$TREE_PATH/.ws-session"
+    echo "UTIL_SURFACE=$UTIL_SURFACE" >> "$TREE_PATH/.ws-session"
 
     ok "Layout ready: terminal | diffity + utility pane"
 else

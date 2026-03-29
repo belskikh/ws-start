@@ -46,6 +46,14 @@ else
     echo -e "${YELLOW}[ws-stop]${NC} Diffity was not running"
 fi
 
+# ── Close cmux panes (browser + utility terminal) ──
+if [[ -n "${BROWSER_SURFACE:-}" ]]; then
+    cmux close-surface --surface "$BROWSER_SURFACE" 2>/dev/null || true
+fi
+if [[ -n "${UTIL_SURFACE:-}" ]]; then
+    cmux close-surface --surface "$UTIL_SURFACE" 2>/dev/null || true
+fi
+
 # ── Clean up session files ──
 rm -f "$SESSION_DIR/.ws-session"
 rm -f "$SESSION_DIR/.diffity-pid"
@@ -58,6 +66,9 @@ if $REMOVE_TREE; then
         echo "  cd $GIT_ROOT && git worktree remove .trees/$BRANCH --force"
     }
     echo -e "${GREEN}[ws-stop]${NC} Worktree removed"
+    git -C "$GIT_ROOT" branch -d "$BRANCH" 2>/dev/null || \
+    git -C "$GIT_ROOT" branch -D "$BRANCH" 2>/dev/null || \
+    echo -e "${YELLOW}[ws-stop]${NC} Could not delete branch $BRANCH (already deleted or not merged)"
 
     # cd back to repo root — the worktree dir is gone so we must leave it.
     # cmux send types the command into this terminal after the script exits.
